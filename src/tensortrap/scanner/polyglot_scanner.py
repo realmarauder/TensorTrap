@@ -881,6 +881,11 @@ def scan_polyglot_with_context(
     if not use_context_analysis or not findings:
         return findings
 
+    # Context analysis applies only to HIGH and CRITICAL findings (see the loop below). Without
+    # one there is nothing to analyze, so do not read the file: it may be tens of gigabytes.
+    if not any(f.severity in (Severity.HIGH, Severity.CRITICAL) for f in findings):
+        return findings
+
     # Lazy import to avoid circular dependencies
     from tensortrap.scanner.context_analyzer import ContextAnalyzer
 

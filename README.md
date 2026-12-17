@@ -220,7 +220,7 @@ Reports are saved with timestamps: `tensortrap_report_YYYYMMDD_HHMMSS.{txt,json,
 | Pickle | .pkl, .pickle, .pt, .pth, .bin, .ckpt, .joblib | High (code execution) |
 | PyTorch ZIP | .pt, .pth (ZIP archives) | High (internal pickles) |
 | Safetensors | .safetensors | Low (data only) |
-| GGUF | .gguf | Medium (template injection) |
+| GGUF | .gguf | Medium (template injection, data hidden after the weights) |
 | ONNX | .onnx | Medium (path traversal) |
 | Keras/HDF5 | .h5, .hdf5, .keras | High (Lambda layers, pickle) |
 | YAML | .yaml, .yml | Medium (unsafe deserialization) |
@@ -244,9 +244,17 @@ Reports are saved with timestamps: `tensortrap_report_YYYYMMDD_HHMMSS.{txt,json,
 
 ### GGUF Files
 - **Invalid format**: Wrong magic number, unknown versions
+- **Data hidden outside the tensors**: Bytes after the last tensor, non-zero padding, unaccounted gaps and overlapping tensors. Every tensor's size is computed from its shape and type, so anything the header does not account for is reported, along with what it looks like (Windows, Linux or macOS executable, archive, script, or unrecognized data)
+- **Programs among the weights**: While the file is hashed it is searched for Windows and Linux programs stored as they are; the start of every tensor and every binary metadata value is checked for a program or archive header
+- **Poisoned chat templates**: Commands (PowerShell, shell, download-and-run), fake directive turns, hidden text-direction characters, encoded blocks, and published indicators from the November 2026 Hugging Face campaign, including words spelled in pieces (`"power" ~ "shell"`). Every key that carries a template is checked, and each template's SHA-256 is reported so it can be compared with the original model's
 - **Jinja template injection**: CVE-2024-34359 patterns
+- **Unreadable or malformed headers**: If a metadata or tensor entry cannot be read, a key is repeated, or a tensor type is unknown, the file is reported as not inspected instead of clean
 - **Anomalous structure**: Excessive tensor/metadata counts
-- **Suspicious metadata**: Code patterns in metadata values
+- **Suspicious metadata**: Code patterns, command shapes and known indicators in metadata values
+
+GGUF files are read from the header and tensor table and hashed in chunks, so a 29 GB model needs about as much memory as a 1 GB one (about 94 MB measured).
+
+**What a file scan cannot see.** A payload that was compressed or encrypted and stored inside a tensor's own bytes looks like weights. A template can build text in more ways than a pattern list can undo. Behavior trained into the weights is not in the file's structure at all. Compare the file's SHA-256, and the template SHA-256 that TensorTrap prints, with the original publisher's.
 
 ### ONNX Files
 - **Path traversal**: CVE-2024-27318, CVE-2024-5187 via external_data
