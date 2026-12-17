@@ -1,6 +1,7 @@
 # .github/workflows/build-executables.yml
-# Builds standalone executables for Windows, macOS, and Linux
-# Triggered on releases or manually via workflow_dispatch
+# Builds standalone executables for Windows, macOS, and Linux and attaches them to a release.
+# Runs when a release is published. To build for a release that already exists, run it by hand
+# (Actions > Build Executables > Run workflow) and give the release tag.
 
 name: Build Executables
 
@@ -10,17 +11,22 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g., v0.1.0)'
+        description: 'Release tag to build and attach to (e.g., v1.3.0)'
         required: true
         type: string
 
 permissions:
   contents: write  # Required to upload release assets
 
+env:
+  # The tag being built: the published release's tag, or the one typed in for a manual run
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.version }}
+
 jobs:
   build:
-    name: Build ${{ matrix.os }}
+    name: Build ${{ matrix.asset_name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -34,9 +40,19 @@ jobs:
           - os: macos-latest
             artifact_name: tensortrap
             asset_name: tensortrap-macos-arm64
+          - os: macos-15-intel  # the last Intel macOS runner image; supported until August 2027
+            artifact_name: tensortrap
+            asset_name: tensortrap-macos-x64
+
+    # bash on every platform, Windows included: the commands below use bash syntax
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -59,72 +75,61 @@ jobs:
             --hidden-import=tensortrap.scanner.pickle_scanner \
             --hidden-import=tensortrap.scanner.safetensors_scanner \
             --hidden-import=tensortrap.scanner.gguf_scanner \
+            --hidden-import=tensortrap.scanner.program_sweep \
             --hidden-import=tensortrap.scanner.onnx_scanner \
             --hidden-import=tensortrap.scanner.keras_scanner \
             --hidden-import=tensortrap.scanner.yaml_scanner \
             --hidden-import=tensortrap.scanner.comfyui_scanner \
             src/tensortrap/__main__.py
 
+      # Prove the built program runs and scans, not only that it was built: it must report the
+      # version being released, pass a well-formed model file, and fail one with bytes hidden
+      # after the weights.
       - name: Test executable
         run: |
-          ./dist/tensortrap --version
-        shell: bash
+          ./dist/tensortrap version
+          ./dist/tensortrap version | grep -F "v${RELEASE_TAG#v}"
+          python - <<'EOF'
+          import struct
+          head = struct.pack("<IIQQ", 0x46554747, 3, 0, 0)  # GGUF v3, no tensors, no metadata
+          open("clean.gguf", "wb").write(head)
+          open("hidden.gguf", "wb").write(head + b"MZ" + b"\x90" * 4094)
+          EOF
+          ./dist/tensortrap scan clean.gguf --json --no-report > clean.json
+          ./dist/tensortrap scan hidden.gguf --json --no-report > hidden.json || true
+          python - <<'EOF'
+          import json
+          clean = json.load(open("clean.json"))["results"][0]
+          hidden = json.load(open("hidden.json"))["results"][0]
+          print("clean :", clean["format"], clean["is_safe"], clean["max_severity"])
+          print("hidden:", hidden["format"], hidden["is_safe"], hidden["max_severity"])
+          assert clean["format"] == "gguf" and clean["is_safe"] is True
+          assert hidden["is_safe"] is False and hidden["max_severity"] == "critical"
+          assert len(clean["file_hash"]) == 64
+          EOF
+
+      - name: Name the download and write its checksum
+        run: |
+          cp "dist/${{ matrix.artifact_name }}" "${{ matrix.asset_name }}"
+          python - "${{ matrix.asset_name }}" <<'EOF'
+          import hashlib, sys
+          name = sys.argv[1]
+          digest = hashlib.sha256(open(name, "rb").read()).hexdigest()
+          open(name + ".sha256", "w", newline="\n").write(f"{digest}  {name}\n")
+          print(digest, name)
+          EOF
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
-          path: dist/${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.asset_name }}
+            ${{ matrix.asset_name }}.sha256
 
       - name: Upload to release
-        if: github.event_name == 'release'
-        uses: actions/upload-release-asset@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ github.event.release.upload_url }}
-          asset_path: dist/${{ matrix.artifact_name }}
-          asset_name: ${{ matrix.asset_name }}
-          asset_content_type: application/octet-stream
-
-  build-macos-intel:
-    name: Build macOS Intel
-    runs-on: macos-13  # Intel runner
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python -m pip install --upgrade pip
-          pip install -e .
-          pip install pyinstaller
-
-      - name: Build executable
-        run: |
-          pyinstaller --onefile \
-            --name tensortrap \
-            --console \
-            --collect-all tensortrap \
-            src/tensortrap/__main__.py
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: tensortrap-macos-x64
-          path: dist/tensortrap
-
-      - name: Upload to release
-        if: github.event_name == 'release'
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ github.event.release.upload_url }}
-          asset_path: dist/tensortrap
-          asset_name: tensortrap-macos-x64
-          asset_content_type: application/octet-stream
+          gh release upload "$RELEASE_TAG" "${{ matrix.asset_name }}" "${{ matrix.asset_name }}.sha256" \
+            --repo "${{ github.repository }}" --clobber
