@@ -22,11 +22,49 @@ from tensortrap.scanner.polyglot_scanner import (
     scan_polyglot,
     scan_polyglot_with_context,
 )
+from tensortrap.scanner.program_sweep import EmbeddedProgramSweep
 from tensortrap.scanner.recommendations import add_recommendations
 from tensortrap.scanner.results import Finding, ScanResult, Severity
 from tensortrap.scanner.safetensors_scanner import scan_safetensors
 from tensortrap.scanner.yaml_scanner import scan_yaml_file
 from tensortrap.signatures.patterns import FORMAT_EXTENSIONS, detect_format
+
+# Size of each read while hashing, and how much of the file's start is kept for scanners
+_HASH_CHUNK_BYTES = 4 * 1024 * 1024
+_HEAD_BYTES = 1_048_576
+
+
+def _hash_and_head(
+    filepath: Path, compute_hash: bool, sweep: EmbeddedProgramSweep | None = None
+) -> tuple[str, bytes]:
+    """Read a file once, in chunks: return its SHA-256 and its first megabyte.
+
+    Args:
+        filepath: Path to file
+        compute_hash: Whether to compute the hash. When False only the first megabyte is read.
+        sweep: Optional search for stored programs, fed the same bytes as the hash
+
+    Returns:
+        Tuple of (hex digest or "", first megabyte). Both are empty if the file cannot be read.
+    """
+    try:
+        with open(filepath, "rb") as f:
+            head = f.read(_HEAD_BYTES)
+            if not compute_hash:
+                return "", head
+            digest = hashlib.sha256(head)
+            if sweep is not None:
+                sweep.feed(head)
+            while True:
+                chunk = f.read(_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if sweep is not None:
+                    sweep.feed(chunk)
+            return digest.hexdigest(), head
+    except OSError:
+        return "", b""
 
 
 def scan_file(
@@ -107,22 +145,18 @@ def scan_file(
     # Detect format
     file_format = detect_format(filepath)
 
-    # Read file data once for all scanners to share.
-    # For very large files (>100MB), we still read but scanners will
-    # use the streaming parser to skip binary data efficiently.
-    try:
-        with open(filepath, "rb") as f:
-            file_data = f.read()
-    except OSError:
-        file_data = b""
+    # Hash the file in chunks and keep only its first megabyte. Model files run to tens of
+    # gigabytes, so the engine never holds a whole file; each scanner reads the parts it
+    # needs (the GGUF scanner reads the header and tensor table, never the weights).
+    # For GGUF files the same pass also searches the weights for stored programs.
+    sweep = EmbeddedProgramSweep() if file_format == "gguf" and compute_hash else None
+    file_hash, head = _hash_and_head(filepath, compute_hash, sweep)
+    if file_format == "gguf":
+        scan_options["gguf_swept"] = sweep is not None
+        scan_options["gguf_program_hits"] = sweep.confirmed(filepath) if sweep else []
 
-    # Compute hash from cached data (avoids re-reading the file)
-    file_hash = ""
-    if compute_hash:
-        file_hash = hashlib.sha256(file_data).hexdigest()
-
-    # Run appropriate scanner with cached data
-    findings = _scan_by_format(filepath, file_format, scan_options, file_data=file_data)
+    # Run appropriate scanner, sharing the first megabyte
+    findings = _scan_by_format(filepath, file_format, scan_options, file_data=head)
 
     # Run external validation if enabled
     if use_external_validation and findings:
@@ -130,9 +164,6 @@ def scan_file(
 
     # Calculate scan time
     scan_time_ms = (time.perf_counter() - start_time) * 1000
-
-    # Free the cached data to avoid holding large buffers in memory
-    del file_data
 
     return ScanResult(
         filepath=filepath,
@@ -283,7 +314,7 @@ def _scan_by_format(
         filepath: Path to file
         file_format: Detected format
         scan_options: Context analysis options
-        file_data: Pre-read file data (avoids redundant reads)
+        file_data: The first megabyte of the file, pre-read (avoids a redundant read)
 
     Returns:
         List of findings
@@ -301,7 +332,13 @@ def _scan_by_format(
     elif file_format == "safetensors":
         findings.extend(scan_safetensors(filepath))
     elif file_format == "gguf":
-        findings.extend(scan_gguf(filepath))
+        findings.extend(
+            scan_gguf(
+                filepath,
+                program_hits=options.get("gguf_program_hits"),
+                swept=options.get("gguf_swept"),
+            )
+        )
     elif file_format == "onnx":
         findings.extend(scan_onnx_file(filepath))
     elif file_format == "keras":
@@ -349,7 +386,7 @@ def _scan_by_format(
         findings.extend(polyglot_findings)
 
     # Run obfuscation detection on high-risk formats
-    # Use cached data instead of re-reading the file
+    # Use the pre-read first megabyte instead of re-reading the file
     if file_format in ("pickle", "onnx", "keras", "unknown"):
         obfuscation_data = file_data[:1_048_576] if file_data else b""
         if not obfuscation_data:

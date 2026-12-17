@@ -5,6 +5,50 @@ All notable changes to TensorTrap will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-17
+
+Closes the gaps that would have let the November 2026 poisoned-GGUF campaign through. Those files
+carried a rewritten chat template (the model printed a PowerShell command, or an agent was told to
+download and run a script) and a Windows executable after the last tensor. Version 1.2.0 reported
+such a file as clean.
+
+### Added
+- **GGUF layout check**: Reads the tensor table and computes every tensor's size from its shape and type. Non-zero bytes after the last tensor are CRITICAL. Non-zero padding, unaccounted gaps, overlapping tensors, tensors that run past the end of the file and element counts that are not whole blocks are HIGH. Misaligned offsets and a run of zeros after the weights longer than padding are MEDIUM. The finding names what the hidden bytes look like, starting from the first non-zero byte.
+- **Programs among the weights**: While a GGUF file is hashed, the same pass searches it for a Windows program (by the text line every standard one carries) and a Linux program (by its header). A hit is CRITICAL and names the tensor it sits in. With `--no-hash` the search does not run and the report says so.
+- **Files stored as tensors or as metadata**: The start of every tensor of 4 bytes or more, and every binary metadata value, is checked for a program or archive header (Windows PE, Linux ELF, macOS Mach-O, ZIP, 7-Zip, RAR, script). Text values are checked for a base64-encoded Windows program.
+- **Chat template indicators**: Commands (PowerShell, cmd, shell, download piped to a shell) and .NET unpack-and-write calls are HIGH. Fake directive turns are HIGH. Published indicators from the November 2026 reports (one template SHA-256 and six strings) are CRITICAL. Hidden text-direction characters, encoded blocks and Windows script file names are MEDIUM. Links and softer wording are LOW.
+- **Words spelled in pieces**: Before matching, templates are also read with simple splits undone: `"power" ~ "shell"`, `"power" + "shell"`, `["power", "shell"] | join`, pieces in neighboring `{{ }}` outputs, a comment inside a word, zero-width characters and full-width letters. A match found only that way is reported as spelled in pieces.
+- **All template keys**: Named templates (`tokenizer.chat_template.<name>`), templates inside string arrays and every copy of a repeated key are scanned, not only `tokenizer.chat_template`.
+- **Template hash in findings**: Each template's key, length and SHA-256 are reported so it can be compared with the original model's template.
+- **Tensor type table**: Sizes for every ggml tensor type through llama.cpp b13373, including NVFP4, MXFP4, Q1_0, Q2_0, F8_E4M3 and PTQ1_0.
+- **Advice written for GGUF**: Every GGUF finding carries its own recommendation. None falls back to advice written for pickle or YAML files.
+
+### Fixed
+- **Silent parser stop**: The GGUF parser stopped without a word at the first metadata entry it could not read, at 1,000 entries, or at an array over 1,000,000 entries, and the file then scanned as clean. Anything after that point, including the chat template, went unchecked. Lengths are now checked against the bytes left in the file. The limits that remain (64 MB per string, 192 MB of metadata in all, 100,000 metadata entries, 1,000,000 tensors) are far above any real model, and reaching one is a HIGH finding that says the file was not fully inspected.
+- **Repeated metadata keys**: A second copy of a key replaced the first before scanning, so a planted template could hide behind a clean one. Every copy is now scanned and a repeated key is HIGH (llama.cpp refuses such files).
+- **Whole-file read**: The engine read each file fully into memory to hash it, so a 29 GB model could not be scanned on a 31 GB machine. Hashing now streams in 4 MB chunks. The polyglot check no longer reads the whole file when it has no HIGH or CRITICAL finding to analyze, which it did for names like `model.bin.gguf`.
+- **False positives on ordinary keys and metadata**: Suspicious key words matched as substrings, so `clip.has_vision_encoder` ("code") and `general.description` ("script") were flagged MEDIUM. They now match whole words, and an architecture's own prefix (`command-r.block_count`) is left out.
+
+### Changed
+- An unsupported GGUF version, an unknown tensor type id, or a metadata or tensor table that cannot be read to the end is a HIGH finding that says what was not inspected.
+- GGUF version 1 files are reported as not inspected. Version 1 used a different layout that the parser never read correctly, and current loaders refuse it.
+- A metadata array of more than 4,000,000 entries has its bounds checked but its contents are not searched; this is reported at MEDIUM. Vocabulary values (`tokenizer.ggml.tokens`, `merges`, `added_tokens`, `tokenizer.huggingface.json`) are searched for stored programs but not for command words, since a vocabulary contains every word.
+- Outside chat templates, a bare tool name ("PowerShell" in a model name) or a download line in a description is not a finding. Command shapes (`iex (...)`, `Invoke-WebRequest`, a download piped to a shell) still are.
+
+### What a file scan cannot see
+- A payload that was compressed or encrypted and then stored inside a tensor's own bytes. It has no marker and looks like weights. Two reviewers built such files; they scan clean.
+- A Windows program built without the standard "cannot be run in DOS mode" line, stored among the weights.
+- A template that builds its text through variables, `replace` filters or character codes. The piece-joining above undoes only the simple forms.
+- Behavior trained into the weights.
+The check that covers the first three is comparing the file's SHA-256, and the template's SHA-256 that TensorTrap now prints, with the original publisher's.
+
+### Measured
+- Qwen 9B Q4_K_M (5.63 GB) through the CLI: peak memory 5,578 MB to 94 MB with the same SHA-256. Wall time 7.1 s to 8.2 s; the program search adds 43% to hashing (4.8 s to 6.9 s).
+- 20 real GGUF files (15 Nemotron builds from NVIDIA, ggml-org and two third-party publishers, 0.7 to 29 GB; 5 Qwen builds): no findings above INFO. The header and layout pass takes 1 to 3 seconds per file over a network mount.
+- Program search over 166.7 GB of real weights (the same 20 files): 26 chance matches of the four-byte Linux marker, all rejected by the header check, and no findings. On a second machine the search alone ran at 1.44 GB/s.
+- A stand-in built from a real model's header with a planted template, appended executable bytes, or both: CRITICAL in each case.
+- Two independent reviews (one adversarial) ran against the first cut of this release. Of the attack files the adversarial review built, five that scanned clean are now caught; the two compressed-payload files and one split command in a non-template key are not, as listed above.
+
 ## [1.2.0] - 2026-03-27
 
 ### Performance
